@@ -1,25 +1,77 @@
-import { createSlice, createAsyncThunk, isAnyOf } from "@reduxjs/toolkit";
+
+import { createSlice, createAsyncThunk } from "@reduxjs/toolkit";
+
+// ============================================================
+// CONFIGURATION
+// ============================================================
 
 export const STORAGE_KEY = "weather_app_data";
-const CACHE_TTL = 10 * 60 * 1000; // 10 min: repeated clicks on the map reuse results
-export const STALE_AFTER = 30 * 60 * 1000; // 30 min: App refreshes older saved data
 
-// ---- helpers ---------------------------------------------------------------
+const CACHE_TTL = 10 * 60 * 1000;
+export const STALE_AFTER = 30 * 60 * 1000;
+
+const DEFAULT_MAP_ZOOM = 10;
+const CITY_MAP_ZOOM = 11;
+const COUNTRY_MAP_ZOOM = 5;
+
+const API = {
+  forecast: "https://api.open-meteo.com/v1/forecast",
+  geocoding: "https://geocoding-api.open-meteo.com/v1/search",
+  countries: "https://restcountries.com/v3.1/name",
+};
+
+// ============================================================
+// VALIDATION
+// ============================================================
+
 const isValidCoords = (lat, lon) =>
-  Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+  Number.isFinite(Number(lat)) &&
+  Number.isFinite(Number(lon)) &&
+  Math.abs(Number(lat)) <= 90 &&
+  Math.abs(Number(lon)) <= 180;
 
-// Never trust localStorage: it can be edited or come from an older app version.
-const isValidSaved = (d) =>
-  d &&
-  typeof d.city === "string" &&
-  isValidCoords(d.coords?.lat, d.coords?.lon) &&
-  Number.isFinite(d.current?.temperature) &&
-  Array.isArray(d.chartData) &&
-  !Number.isNaN(Date.parse(d.updatedAt));
+const isValidSaved = (data) =>
+  data &&
+  typeof data.city === "string" &&
+  isValidCoords(data.coords?.lat, data.coords?.lon) &&
+  Number.isFinite(Number(data.current?.temperature)) &&
+  Array.isArray(data.chartData) &&
+  data.chartData.length > 0 &&
+  typeof data.updatedAt === "string" &&
+  Number.isFinite(Date.parse(data.updatedAt));
+
+const normalizeZoom = (zoom) => {
+  const value = Number(zoom);
+
+  if (!Number.isFinite(value)) {
+    return DEFAULT_MAP_ZOOM;
+  }
+
+  return Math.min(18, Math.max(2, value));
+};
+
+const normalizeQuery = (value) =>
+  String(value ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 80);
+
+// ============================================================
+// LOCAL STORAGE
+// ============================================================
 
 const loadFromStorage = () => {
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (typeof localStorage === "undefined") {
+      return null;
+    }
+
+    const raw = localStorage.getItem(STORAGE_KEY);
+
+    if (!raw) return null;
+
+    const saved = JSON.parse(raw);
+
     return isValidSaved(saved) ? saved : null;
   } catch {
     return null;
@@ -28,157 +80,559 @@ const loadFromStorage = () => {
 
 export const saveToStorage = (data) => {
   try {
-    if (data) localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    if (typeof localStorage === "undefined" || !isValidSaved(data)) {
+      return;
+    }
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   } catch {
-    /* storage full or blocked: the app still works without it */
+    // Storage may be unavailable or full.
   }
 };
+
+const removeFromStorage = () => {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+};
+
+// ============================================================
+// CACHE
+// ============================================================
 
 const cache = new Map();
-let controller = null; // only the latest request may update the UI
 
-const fetchJson = async (url, signal, errorText) => {
-  const res = await fetch(url, { signal });
-  if (!res.ok) throw new Error(errorText);
-  return res.json();
-};
+const getCacheKey = (lat, lon) =>
+  `${Number(lat).toFixed(3)},${Number(lon).toFixed(3)}`;
 
-async function loadForecast({ lat, lon, cityName, country }, signal) {
-  if (!isValidCoords(lat, lon)) throw new Error("Koordinatlar nädogry.");
+const getCachedForecast = (lat, lon) => {
+  const key = getCacheKey(lat, lon);
+  const cached = cache.get(key);
 
-  const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_TTL) {
-    return { ...hit.data, city: cityName, country, updatedAt: new Date(hit.at).toISOString() };
+  if (!cached) return null;
+
+  const expired = Date.now() - cached.at >= CACHE_TTL;
+
+  if (expired) {
+    cache.delete(key);
+    return null;
   }
 
+  return cached.data;
+};
+
+const setCachedForecast = (lat, lon, data) => {
+  const key = getCacheKey(lat, lon);
+
+  cache.set(key, {
+    at: Date.now(),
+    data,
+  });
+
+  // Prevent unlimited cache growth.
+  if (cache.size > 50) {
+    const oldestKey = cache.keys().next().value;
+
+    if (oldestKey) {
+      cache.delete(oldestKey);
+    }
+  }
+};
+
+// ============================================================
+// API HELPERS
+// ============================================================
+
+const fetchJson = async (url, signal, errorText) => {
+  const response = await fetch(url, {
+    method: "GET",
+    signal,
+    headers: {
+      Accept: "application/json",
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(errorText);
+  }
+
+  return response.json();
+};
+
+const isAbortError = (error) => error?.name === "AbortError";
+
+// ============================================================
+// REQUEST MANAGER
+// ============================================================
+
+// Only one weather request should be active at a time.
+let activeController = null;
+
+const run = async (work, { signal, rejectWithValue }) => {
+  // Cancel the previous weather request.
+  activeController?.abort();
+
+  const controller = new AbortController();
+
+  activeController = controller;
+
+  // Connect Redux Toolkit cancellation to fetch cancellation.
+  const abortFromThunk = () => controller.abort();
+
+  if (signal?.aborted) {
+    controller.abort();
+  } else {
+    signal?.addEventListener("abort", abortFromThunk, { once: true });
+  }
+
+  try {
+    return await work(controller.signal);
+  } catch (error) {
+    if (isAbortError(error) || controller.signal.aborted) {
+      return rejectWithValue(null);
+    }
+
+    return rejectWithValue(error?.message || "Ýalňyşlyk çykdy.");
+  } finally {
+    signal?.removeEventListener("abort", abortFromThunk);
+
+    if (activeController === controller) {
+      activeController = null;
+    }
+  }
+};
+
+// ============================================================
+// CITY GEOCODING
+// ============================================================
+
+async function searchCity(name, signal) {
   const params = new URLSearchParams({
-    latitude: lat,
-    longitude: lon,
+    name,
+    count: "1",
+    language: "en",
+    format: "json",
+  });
+
+  const result = await fetchJson(
+    `${API.geocoding}?${params.toString()}`,
+    signal,
+    "Şäheri gözläp bolmady.",
+  );
+
+  const city = result.results?.[0];
+
+  if (!city || !isValidCoords(city.latitude, city.longitude)) {
+    return null;
+  }
+
+  return city;
+}
+
+// ============================================================
+// COUNTRY GEOCODING
+// ============================================================
+
+async function searchCountry(name, signal) {
+  const url =
+    `${API.countries}/${encodeURIComponent(name)}` + "?fields=name,latlng";
+
+  const result = await fetchJson(url, signal, "Ýurdy gözläp bolmady.");
+
+  if (!Array.isArray(result) || !result.length) {
+    return null;
+  }
+
+  return (
+    result.find((country) => {
+      const coords = country.latlng;
+
+      return (
+        Array.isArray(coords) &&
+        coords.length >= 2 &&
+        isValidCoords(coords[0], coords[1])
+      );
+    }) ?? null
+  );
+}
+
+// ============================================================
+// WEATHER FORECAST
+// ============================================================
+
+async function loadForecast(
+  { lat, lon, cityName, country = "", mapZoom = DEFAULT_MAP_ZOOM },
+  signal,
+) {
+  lat = Number(lat);
+  lon = Number(lon);
+
+  if (!isValidCoords(lat, lon)) {
+    throw new Error("Koordinatlar nädogry.");
+  }
+
+  const zoom = normalizeZoom(mapZoom);
+
+  // Check cache first.
+  const cached = getCachedForecast(lat, lon);
+
+  if (cached) {
+    return {
+      ...cached,
+      city: cityName || cached.city,
+      country: country || cached.country,
+      coords: { lat, lon },
+      mapZoom: zoom,
+    };
+  }
+
+  // Open-Meteo API parameters.
+  const params = new URLSearchParams({
+    latitude: String(lat),
+    longitude: String(lon),
+
     current_weather: "true",
-    daily:
-      "temperature_2m_max,temperature_2m_min,weathercode,sunrise,sunset,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,uv_index_max",
-    past_days: 7,
-    forecast_days: 10,
+
+    daily: [
+      "temperature_2m_max",
+      "temperature_2m_min",
+      "weathercode",
+      "sunrise",
+      "sunset",
+      "precipitation_sum",
+      "precipitation_probability_max",
+      "wind_speed_10m_max",
+      "uv_index_max",
+    ].join(","),
+
+    past_days: "7",
+    forecast_days: "10",
     timezone: "auto",
   });
-  const data = await fetchJson(
-    `https://api.open-meteo.com/v1/forecast?${params}`,
+
+  const weather = await fetchJson(
+    `${API.forecast}?${params.toString()}`,
     signal,
     "Howa maglumatyny alyp bolmady.",
   );
-  console.log(data)
 
-  const d = data.daily;
-  const chartData = d.time.map((date, i) => ({
+  if (!weather.current_weather || !Array.isArray(weather.daily?.time)) {
+    throw new Error("Howa maglumatlary doly däl.");
+  }
+
+  const daily = weather.daily;
+
+  // 7 previous days + today = index 7.
+  const todayIndex = 7;
+
+  // ==========================================================
+  // CHART DATA
+  // ==========================================================
+
+  const chartData = daily.time.map((date, index) => ({
     date: date.slice(5),
     fullDate: date,
-    max: d.temperature_2m_max[i],
-    min: d.temperature_2m_min[i],
-    code: d.weathercode[i],
-    type: i < 7 ? "Geçen" : i === 7 ? "Şu gün" : "Çaklama",
+
+    max: daily.temperature_2m_max?.[index] ?? null,
+
+    min: daily.temperature_2m_min?.[index] ?? null,
+
+    code: daily.weathercode?.[index] ?? null,
+
+    type:
+      index < todayIndex
+        ? "Geçen"
+        : index === todayIndex
+          ? "Şu gün"
+          : "Çaklama",
   }));
+
+  // ==========================================================
+  // FINAL PAYLOAD
+  // ==========================================================
 
   const payload = {
     city: cityName,
     country,
-    coords: { lat, lon },
-    current: data.current_weather,
+
+    coords: {
+      lat,
+      lon,
+    },
+
+    mapZoom: zoom,
+
+    current: weather.current_weather,
+
     meta: {
-      elevation: data.elevation,
-      timezone: data.timezone,
-      timezoneAbbreviation: data.timezone_abbreviation,
+      elevation: weather.elevation ?? null,
+      timezone: weather.timezone ?? null,
+
+      timezoneAbbreviation: weather.timezone_abbreviation ?? null,
     },
+
     todayDetails: {
-      sunrise: d.sunrise[7],
-      sunset: d.sunset[7],
-      precipitationSum: d.precipitation_sum[7],
-      precipitationProb: d.precipitation_probability_max[7],
-      windMax: d.wind_speed_10m_max[7],
-      uvMax: d.uv_index_max[7],
+      sunrise: daily.sunrise?.[todayIndex] ?? null,
+
+      sunset: daily.sunset?.[todayIndex] ?? null,
+
+      precipitationSum: daily.precipitation_sum?.[todayIndex] ?? null,
+
+      precipitationProb:
+        daily.precipitation_probability_max?.[todayIndex] ?? null,
+
+      windMax: daily.wind_speed_10m_max?.[todayIndex] ?? null,
+
+      uvMax: daily.uv_index_max?.[todayIndex] ?? null,
     },
+
     chartData,
+
     updatedAt: new Date().toISOString(),
   };
-  cache.set(key, { at: Date.now(), data: payload });
+
+  // Save successful response to cache.
+  setCachedForecast(lat, lon, payload);
+
   return payload;
 }
 
-// Starts a new request and cancels the previous one (no race conditions).
-const run = async (work, { rejectWithValue }) => {
-  controller?.abort();
-  const mine = (controller = new AbortController());
-  try {
-    return await work(mine.signal);
-  } catch (err) {
-    if (err.name === "AbortError") return rejectWithValue(null); // superseded, not an error
-    return rejectWithValue(err.message || "Ýalňyşlyk çykdy.");
-  }
-};
+// ============================================================
+// FETCH WEATHER BY COORDINATES
+// ============================================================
 
-// ---- thunks ----------------------------------------------------------------
 export const fetchWeatherByCoords = createAsyncThunk(
   "weather/fetchByCoords",
-  ({ lat, lon, cityName = "Meniň ýerim", country = "" }, api) =>
-    run((signal) => loadForecast({ lat, lon, cityName, country }, signal), api),
+
+  async (
+    {
+      lat,
+      lon,
+      cityName = "Meniň ýerim",
+      country = "",
+      mapZoom = DEFAULT_MAP_ZOOM,
+    },
+    api,
+  ) => {
+    return run(
+      (signal) =>
+        loadForecast(
+          {
+            lat,
+            lon,
+            cityName,
+            country,
+            mapZoom,
+          },
+          signal,
+        ),
+      api,
+    );
+  },
 );
+
+// ============================================================
+// FETCH WEATHER BY CITY OR COUNTRY
+// ============================================================
 
 export const fetchWeatherByCity = createAsyncThunk(
   "weather/fetchByCity",
-  (cityQuery, api) =>
-    run(async (signal) => {
-      const name = String(cityQuery).trim().slice(0, 80);
-      if (name.length < 2) throw new Error("Iň az 2 harp ýazyň.");
 
-      const geo = await fetchJson(
-        `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=en&format=json`,
-        signal,
-        "Şäheri gözläp bolmady.",
-      );
-      const place = geo.results?.[0];
-      if (!place) throw new Error("Şäher tapylmady.");
+  async (cityQuery, api) => {
+    return run(async (signal) => {
+      const name = normalizeQuery(cityQuery);
+
+      if (name.length < 2) {
+        throw new Error("Iň az 2 harp ýazyň.");
+      }
+
+      // 1. Try city search.
+      const city = await searchCity(name, signal);
+
+      if (city) {
+        return loadForecast(
+          {
+            lat: city.latitude,
+            lon: city.longitude,
+
+            cityName: city.name,
+            country: city.country ?? "",
+
+            mapZoom: CITY_MAP_ZOOM,
+          },
+          signal,
+        );
+      }
+
+      // 2. Try country search.
+      const country = await searchCountry(name, signal);
+
+      if (!country) {
+        throw new Error("Şäher ýa-da ýurt tapylmady.");
+      }
+
+      const [lat, lon] = country.latlng;
+
+      const countryName = country.name?.common || name;
 
       return loadForecast(
-        { lat: place.latitude, lon: place.longitude, cityName: place.name, country: place.country ?? "" },
+        {
+          lat,
+          lon,
+
+          cityName: countryName,
+          country: countryName,
+
+          mapZoom: COUNTRY_MAP_ZOOM,
+        },
         signal,
       );
-    }, api),
+    }, api);
+  },
 );
 
-// ---- slice -----------------------------------------------------------------
-const pending = isAnyOf(fetchWeatherByCoords.pending, fetchWeatherByCity.pending);
-const fulfilled = isAnyOf(fetchWeatherByCoords.fulfilled, fetchWeatherByCity.fulfilled);
-const rejected = isAnyOf(fetchWeatherByCoords.rejected, fetchWeatherByCity.rejected);
+// ============================================================
+// INITIAL STATE
+// ============================================================
+
+const initialState = {
+  data: loadFromStorage(),
+
+  status: "idle",
+
+  error: null,
+
+  // Used to prevent outdated requests from updating state.
+  currentRequestId: null,
+};
+
+// ============================================================
+// WEATHER SLICE
+// ============================================================
 
 const weatherSlice = createSlice({
   name: "weather",
-  initialState: { data: loadFromStorage(), status: "idle", error: null },
+
+  initialState,
+
   reducers: {
     clearError(state) {
       state.error = null;
     },
+
+    clearWeather(state) {
+      state.data = null;
+      state.status = "idle";
+      state.error = null;
+      state.currentRequestId = null;
+
+      removeFromStorage();
+    },
   },
+
   extraReducers: (builder) => {
     builder
-      .addMatcher(pending, (state) => {
-        state.status = "loading";
-        state.error = null;
-      })
-      .addMatcher(fulfilled, (state, action) => {
-        state.status = "succeeded";
-        state.data = action.payload;
-      })
-      .addMatcher(rejected, (state, action) => {
-        if (action.payload === null) return; // aborted: newer request owns the state
-        state.status = "failed";
-        state.error = action.payload ?? "Ýalňyşlyk çykdy.";
-      });
+
+      // ------------------------------------------------------
+      // PENDING
+      // ------------------------------------------------------
+
+      .addMatcher(
+        (action) =>
+          fetchWeatherByCity.pending.match(action) ||
+          fetchWeatherByCoords.pending.match(action),
+
+        (state, action) => {
+          state.status = "loading";
+          state.error = null;
+
+          state.currentRequestId = action.meta.requestId;
+        },
+      )
+
+      // ------------------------------------------------------
+      // FULFILLED
+      // ------------------------------------------------------
+
+      .addMatcher(
+        (action) =>
+          fetchWeatherByCity.fulfilled.match(action) ||
+          fetchWeatherByCoords.fulfilled.match(action),
+
+        (state, action) => {
+          // Ignore outdated responses.
+          if (state.currentRequestId !== action.meta.requestId) {
+            return;
+          }
+
+          if (!action.payload) {
+            state.status = state.data ? "succeeded" : "idle";
+
+            state.currentRequestId = null;
+
+            return;
+          }
+
+          state.status = "succeeded";
+          state.data = action.payload;
+          state.error = null;
+          state.currentRequestId = null;
+
+          saveToStorage(action.payload);
+        },
+      )
+
+      // ------------------------------------------------------
+      // REJECTED
+      // ------------------------------------------------------
+
+      .addMatcher(
+        (action) =>
+          fetchWeatherByCity.rejected.match(action) ||
+          fetchWeatherByCoords.rejected.match(action),
+
+        (state, action) => {
+          // Ignore outdated responses.
+          if (state.currentRequestId !== action.meta.requestId) {
+            return;
+          }
+
+          state.currentRequestId = null;
+
+          // Cancelled requests are not user-facing errors.
+          if (action.payload === null || action.meta.aborted) {
+            state.status = state.data ? "succeeded" : "idle";
+
+            return;
+          }
+
+          state.status = "failed";
+
+          state.error =
+            action.payload ?? action.error?.message ?? "Ýalňyşlyk çykdy.";
+        },
+      );
   },
 });
 
-export const { clearError } = weatherSlice.actions;
+// ============================================================
+// EXPORTS
+// ============================================================
+
+export const { clearError, clearWeather } = weatherSlice.actions;
+
 export default weatherSlice.reducer;
 
-export const selectWeather = (s) => s.weather.data;
-export const selectStatus = (s) => s.weather.status;
-export const selectError = (s) => s.weather.error;
+// ============================================================
+// SELECTORS
+// ============================================================
+
+export const selectWeather = (state) => state.weather.data;
+
+export const selectStatus = (state) => state.weather.status;
+
+export const selectError = (state) => state.weather.error;
