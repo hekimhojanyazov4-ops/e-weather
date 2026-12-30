@@ -243,9 +243,14 @@
 @layer base {
 
   body {
-    background: var(--bg);
+    background: url("./assets/background.jpg");
     color: var(--text);
     font-family: var(--font);
+    object-fit: cover;
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+    background-attachment: fixed;
     font-size: var(--font-base);
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
@@ -357,14 +362,14 @@
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
-
+    border-radius: 10px;
     position: sticky;
     inset-block-start: 0;
     z-index: 1000;
 
     gap: 20px;
     margin-block-end: 32px;
-    padding: 0 4px;
+    padding: 10px 5%;
 
     background: color-mix(
       in oklch,
