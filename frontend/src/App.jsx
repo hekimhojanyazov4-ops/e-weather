@@ -1,6 +1,15 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
-import { Search, MapPin, Wind, CircleAlert, Clock, X } from "lucide-react";
+import {
+  Search,
+  MapPin,
+  Wind,
+  CircleAlert,
+  Clock,
+  X,
+  Sun,
+  Moon,
+} from "lucide-react";
 import {
   clearError,
   fetchWeatherByCity,
@@ -9,10 +18,13 @@ import {
   selectStatus,
   selectWeather,
   STALE_AFTER,
-} from "./store/weatherSlice";
+} from "./store/weatherSlice";      
 import ForecastList from "./components/ForecastList";
 import WeatherDetails from "./components/WeatherDetails";
 import "./App.css";
+import logo from './assets/logo.png'
+
+
 
 // Heavy libraries (recharts, leaflet) load only when needed, after first paint.
 const WeatherChart = lazy(() => import("./components/WeatherChart"));
@@ -75,35 +87,84 @@ export default function App() {
   const message = geoError || error;
   const isStale = Boolean(initial?.stale && data?.updatedAt === initial.at);
 
+
+  const [theme, setTheme] = useState(() => {
+  const savedTheme = localStorage.getItem("weather-theme");
+
+  if (savedTheme === "light" || savedTheme === "dark") {
+    return savedTheme;
+  }
+
+  return window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("weather-theme", theme);
+  }, [theme]);
+
+  const toggleTheme = () => {
+    setTheme((current) => current === "light" ? "dark" : "light");
+  };
+
   return (
     <div className="app">
       <div className="container">
-        <header className="header">
-          <h1 className="title">Howa Maglumaty</h1>
+       <header className="header">
+          <h1 className="title">
+            <img src={logo} alt="Weather dashboard" className="logo" />
+          </h1>
 
           <form onSubmit={handleSearch} className="search-form" role="search">
-            <input
-              type="search"
-              value={query}
-              maxLength={80}
-              autoComplete="off"
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Şäher gözläň (mysal: Mary)..."
-              aria-label="Şäheriň ady"
-              className="search-input"
-            />
-            <div className="actions">
-              <button type="submit" disabled={isLoading || !query.trim()} className="btn btn-primary">
-                <Search size={16} aria-hidden="true" />
-                <span>{isLoading ? "Gözlenýär..." : "Gözle"}</span>
-              </button>
-              <button type="button" onClick={handleGeolocation} disabled={isLoading} className="btn btn-secondary">
+            <div className="search-box">
+              <Search size={16} className="search-icon" aria-hidden="true" />
+              <input
+                type="text"
+                value={query}
+                maxLength={80}
+                autoComplete="off"
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Şäher gözläň (mysal: Mary)..."
+                aria-label="Şäheriň ady"
+                className="search-input"
+              />
+              <button
+                type="button"
+                onClick={handleGeolocation}
+                disabled={isLoading}
+                className="geo-btn"
+                aria-label="Meniň ýerim"
+              >
                 <MapPin size={16} aria-hidden="true" />
                 <span>Meniň ýerim</span>
               </button>
             </div>
           </form>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={toggleTheme}
+            aria-label={
+              theme === "light"
+                ? "Garaňky tema geç"
+                : "Ýagty tema geç"
+            }
+            title={
+              theme === "light"
+                ? "Dark mode"
+                : "Light mode"
+            }
+          >
+            {theme === "light" ? (
+              <Moon size={19} aria-hidden="true" />
+            ) : (
+              <Sun size={19} aria-hidden="true" />
+            )}
+          </button>
         </header>
+
 
         <div aria-live="polite" className="sr-only">
           {isLoading ? "Maglumat ýüklenýär" : ""}

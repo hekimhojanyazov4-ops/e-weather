@@ -60,7 +60,7 @@ export default function WeatherMap() {
             dispatch(fetchWeatherByCoords({ lat, lon, cityName })),
         [dispatch],
     );
-
+    
     // 1. Create the map once
     useEffect(() => {
         if (!mapRef.current || mapInstance.current) return;

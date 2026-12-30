@@ -67,6 +67,7 @@ async function loadForecast({ lat, lon, cityName, country }, signal) {
     signal,
     "Howa maglumatyny alyp bolmady.",
   );
+  console.log(data)
 
   const d = data.daily;
   const chartData = d.time.map((date, i) => ({
