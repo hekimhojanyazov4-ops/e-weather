@@ -1,4 +1,3 @@
-
 import React, {
   Suspense,
   lazy,
@@ -21,6 +20,8 @@ import {
   Sun,
   Moon,
   LoaderCircle,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 
 import {
@@ -47,6 +48,221 @@ const MIN_SEARCH_LENGTH = 2;
 
 const PanelFallback = memo(function PanelFallback() {
   return <div className="skeleton skeleton-panel" aria-hidden="true" />;
+});
+
+// --------------------------------------------------
+// Forecast carousel (7 / 10 days)
+//
+// Wraps <ForecastList /> and enhances the `.forecast-grid` it renders:
+// arrows, dots, progress bar, keyboard support and a slide-in animation
+// whenever the number of cards changes (7 ↔ 10 days).
+// No changes to ForecastList are required, as long as it renders
+// `.forecast-grid` > `.forecast-item`.
+// --------------------------------------------------
+
+const PAGE_RATIO = 0.85;
+
+const ForecastCarousel = memo(function ForecastCarousel({ children }) {
+  const rootRef = useRef(null);
+  const trackRef = useRef(null);
+  const goToRef = useRef(() => {});
+
+  const [canPrev, setCanPrev] = useState(false);
+  const [canNext, setCanNext] = useState(false);
+  const [pages, setPages] = useState(1);
+  const [active, setActive] = useState(0);
+  const [progress, setProgress] = useState(1);
+  const [arrowTop, setArrowTop] = useState(null);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return undefined;
+
+    let track = null;
+    let itemCount = 0;
+    let switchTimer = null;
+    let frame = 0;
+    let resizeObserver = null;
+
+    const pageWidth = () => (track ? track.clientWidth * PAGE_RATIO : 0);
+
+    const measure = () => {
+      if (!track) return;
+
+      const max = Math.max(0, track.scrollWidth - track.clientWidth);
+      const ratio = max > 0 ? track.scrollLeft / max : 1;
+      const pageCount = Math.max(
+        1,
+        Math.ceil(track.scrollWidth / Math.max(1, pageWidth())),
+      );
+      const visible = track.clientWidth / Math.max(1, track.scrollWidth);
+
+      setCanPrev(track.scrollLeft > 4);
+      setCanNext(track.scrollLeft < max - 4);
+      setPages(pageCount);
+      setActive(Math.round(ratio * (pageCount - 1)));
+      setProgress(Math.min(1, visible + ratio * (1 - visible)));
+
+      const trackBox = track.getBoundingClientRect();
+      const rootBox = root.getBoundingClientRect();
+      setArrowTop(trackBox.top - rootBox.top + trackBox.height / 2);
+    };
+
+    const onScroll = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    };
+
+    const onKeyDown = (event) => {
+      if (event.key === "ArrowRight") {
+        track.scrollBy({ left: pageWidth() / 3, behavior: "smooth" });
+      } else if (event.key === "ArrowLeft") {
+        track.scrollBy({ left: -pageWidth() / 3, behavior: "smooth" });
+      }
+    };
+
+    const attach = () => {
+      const next = root.querySelector(".forecast-grid");
+      if (next === track) return;
+
+      // detach from previous track
+      if (track) {
+        track.removeEventListener("scroll", onScroll);
+        track.removeEventListener("keydown", onKeyDown);
+        resizeObserver?.disconnect();
+      }
+
+      track = next;
+      trackRef.current = track;
+      if (!track) return;
+
+      itemCount = track.children.length;
+      track.tabIndex = 0;
+      track.setAttribute("aria-label", "Howa çaklamasy karuseli");
+      track.addEventListener("scroll", onScroll, { passive: true });
+      track.addEventListener("keydown", onKeyDown);
+
+      resizeObserver = new ResizeObserver(measure);
+      resizeObserver.observe(track);
+      measure();
+    };
+
+    // 7 ↔ 10 day switch: reset position and play the slide-in animation
+    const onMutation = () => {
+      attach();
+      if (!track) return;
+
+      const count = track.children.length;
+
+      if (count !== itemCount) {
+        itemCount = count;
+        track.scrollTo({ left: 0 });
+        track.classList.add("is-switching");
+
+        clearTimeout(switchTimer);
+        switchTimer = setTimeout(
+          () => track?.classList.remove("is-switching"),
+          700,
+        );
+      }
+
+      measure();
+    };
+
+    goToRef.current = (left) => track?.scrollTo({ left, behavior: "smooth" });
+
+    attach();
+
+    const mutationObserver = new MutationObserver(onMutation);
+    mutationObserver.observe(root, { childList: true, subtree: true });
+
+    window.addEventListener("resize", measure);
+
+    return () => {
+      mutationObserver.disconnect();
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", measure);
+      cancelAnimationFrame(frame);
+      clearTimeout(switchTimer);
+
+      if (track) {
+        track.removeEventListener("scroll", onScroll);
+        track.removeEventListener("keydown", onKeyDown);
+      }
+    };
+  }, []);
+
+  const scrollByPage = useCallback((direction) => {
+    const track = trackRef.current;
+    if (!track) return;
+
+    track.scrollBy({
+      left: direction * track.clientWidth * PAGE_RATIO,
+      behavior: "smooth",
+    });
+  }, []);
+
+  const goToPage = useCallback(
+    (index) => {
+      const track = trackRef.current;
+      if (!track) return;
+
+      const max = Math.max(0, track.scrollWidth - track.clientWidth);
+      goToRef.current(pages > 1 ? (max / (pages - 1)) * index : 0);
+    },
+    [pages],
+  );
+
+  const arrowStyle = arrowTop == null ? undefined : { top: `${arrowTop}px` };
+
+  return (
+    <>
+      <div className="forecast-carousel" ref={rootRef}>
+        <button
+          type="button"
+          className="carousel-btn carousel-btn--prev"
+          style={arrowStyle}
+          onClick={() => scrollByPage(-1)}
+          disabled={!canPrev}
+          aria-label="Öňki günler"
+        >
+          <ChevronLeft size={20} aria-hidden="true" />
+        </button>
+
+        {children}
+
+        <button
+          type="button"
+          className="carousel-btn carousel-btn--next"
+          style={arrowStyle}
+          onClick={() => scrollByPage(1)}
+          disabled={!canNext}
+          aria-label="Indiki günler"
+        >
+          <ChevronRight size={20} aria-hidden="true" />
+        </button>
+      </div>
+
+      {pages > 1 && (
+        <div className="carousel-dots">
+          {Array.from({ length: pages }, (_, index) => (
+            <button
+              key={index}
+              type="button"
+              className={`carousel-dot${index === active ? " is-active" : ""}`}
+              aria-label={`${index + 1}-nji sahypa`}
+              aria-current={index === active}
+              onClick={() => goToPage(index)}
+            />
+          ))}
+        </div>
+      )}
+
+      <div className="carousel-progress" aria-hidden="true">
+        <span style={{ "--carousel-progress": progress.toFixed(3) }} />
+      </div>
+    </>
+  );
 });
 
 // --------------------------------------------------
@@ -611,55 +827,58 @@ export default function App() {
         {/* Weather dashboard */}
         {data && (
           <main className="grid" aria-busy={isLoading}>
-            {/* Current weather */}
+            {/* Current weather — location + giant temperature on the left,
+                animated scene on the right */}
             <section className="card card-hero col-span-12">
               <div className="hero-content">
                 <div className="hero-location">
-                  <div className="status-badge">
-                    <span className="status-dot" />
+                  <div>
+                    <div className="status-badge">
+                      <span className="status-dot" />
 
-                    <span>
-                      {isLoading
-                        ? "Täzelenýär..."
-                        : isStale
-                          ? "Köne maglumat"
-                          : "Häzirki ýagdaý"}
-                    </span>
+                      <span>
+                        {isLoading
+                          ? "Täzelenýär..."
+                          : isStale
+                            ? "Köne maglumat"
+                            : "Häzirki ýagdaý"}
+                      </span>
+                    </div>
+
+                    <h2 className="city-title">
+                      {data.city}
+                      {data.country ? `, ${data.country}` : ""}
+                    </h2>
+
+                    <p className="updated-at alert-row">
+                      <Clock size={13} aria-hidden="true" />
+
+                      <span>
+                        Soňky täzelenme:{" "}
+                        {new Date(data.updatedAt).toLocaleString()}
+                      </span>
+                    </p>
                   </div>
 
-                  <h2 className="city-title">
-                    {data.city}
-                    {data.country ? `, ${data.country}` : ""}
-                  </h2>
+                  <div className="hero-metrics">
+                    <div className="temp-value">
+                      {Math.round(data.current.temperature)}
+                      <span className="temp-unit">°C</span>
+                    </div>
 
-                  <p className="updated-at alert-row">
-                    <Clock size={13} aria-hidden="true" />
+                    <div className="wind-box">
+                      <div className="wind-label">Ýel tizligi</div>
 
-                    <span>
-                      Soňky täzelenme:{" "}
-                      {new Date(data.updatedAt).toLocaleString()}
-                    </span>
-                  </p>
-                </div>
+                      <div className="wind-value alert-row">
+                        <Wind size={18} aria-hidden="true" />
 
-                <WeatherAnimation code={weatherCode} />
-
-                <div className="hero-metrics">
-                  <div className="temp-value">
-                    {Math.round(data.current.temperature)}
-                    <span className="temp-unit">°C</span>
-                  </div>
-
-                  <div className="wind-box">
-                    <div className="wind-label">Ýel tizligi</div>
-
-                    <div className="wind-value alert-row">
-                      <Wind size={18} aria-hidden="true" />
-
-                      <span>{data.current.windspeed} km/sag</span>
+                        <span>{data.current.windspeed} km/sag</span>
+                      </div>
                     </div>
                   </div>
                 </div>
+
+                <WeatherAnimation code={weatherCode} />
               </div>
 
               {/* Background refresh indicator */}
@@ -671,9 +890,11 @@ export default function App() {
               )}
             </section>
 
-            {/* Forecast */}
+            {/* Forecast carousel (7 / 10 days) */}
             <section className="card col-span-12">
-              <ForecastList />
+              <ForecastCarousel>
+                <ForecastList />
+              </ForecastCarousel>
             </section>
 
             {/* Chart */}
